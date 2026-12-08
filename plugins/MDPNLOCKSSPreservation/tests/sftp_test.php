@@ -28,6 +28,22 @@ namespace phpseclib3\Net {
 		public function rename($from,$to) { if (isset(self::$files[$to])) { return false; } self::$files[$to] = self::$files[$from]; unset(self::$files[$from]); return true; }
 	}
 }
+namespace phpseclib4\Net {
+	if (in_array('--phpseclib4',$argv,true)) {
+		class SFTP extends \phpseclib3\Net\SFTP {
+			public function get($path,$localFile,$offset,$length) {
+				if ($localFile !== null) { throw new \InvalidArgumentException('Use null for a phpseclib 4 buffer'); }
+				return parent::get($path,$localFile,$offset,$length);
+			}
+			public function put($path,$local,$mode) : void {
+				if (!parent::put($path,$local,$mode)) { throw new \RuntimeException('Synthetic write failure'); }
+			}
+			public function rename($from,$to) : void {
+				if (!parent::rename($from,$to)) { throw new \RuntimeException('Synthetic rename failure'); }
+			}
+		}
+	}
+}
 namespace {
 	require_once __DIR__.'/../lib/Config.php';
 	require_once __DIR__.'/../lib/SftpTransport.php';
@@ -48,7 +64,8 @@ namespace {
 		$local = $root.'/EXAMPLE_test.tar'; file_put_contents($local,'synthetic archive bytes');
 		$part = ['filename' => basename($local),'sha256' => hash_file('sha256',$local)];
 		\phpseclib3\Net\SFTP::$interrupt = true;
-		fails(function() use ($transport,$local,$part) { $transport->send($local,$part); },'interrupted');
+		$phpseclib4 = class_exists('phpseclib4\\Net\\SFTP',false);
+		fails(function() use ($transport,$local,$part) { $transport->send($local,$part); },$phpseclib4 ? 'transfer failed' : 'interrupted');
 		verify(!isset(\phpseclib3\Net\SFTP::$files['/incoming/EXAMPLE_test.tar']),'Partial uploads must not be finalized');
 		$transport->send($local,$part);
 		verify(\phpseclib3\Net\SFTP::$files['/incoming/EXAMPLE_test.tar'] === file_get_contents($local),'Resume retains the original archive bytes');
@@ -73,6 +90,6 @@ namespace {
 		}
 		chmod($credential,0644);
 		fails(function() use ($values) { new \MDPNPreservation\SftpTransport(new \MDPNPreservation\Config($values)); },'private credentials_file');
-		print "Preservation SFTP identity, resume and immutability checks passed.\n";
+		printf("Preservation SFTP identity, resume and immutability checks passed for phpseclib %d.\n",$phpseclib4 ? 4 : 3);
 	} finally { foreach (glob($root.'/*') as $file) { unlink($file); } rmdir($root); }
 }

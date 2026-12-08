@@ -18,8 +18,10 @@ final class SftpTransport {
 		catch (\Throwable $e) { throw new Failure('SFTP credentials_file must contain valid JSON.'); }
 		$username = $credentials['sftp_username'] ?? null; $password = $credentials['sftp_password'] ?? null;
 		if (!is_string($username) || !is_string($password) || $username === '' || $password === '') { throw new Failure('SFTP credentials are incomplete.'); }
-		$this->class = class_exists('phpseclib3\\Net\\SFTP') ? 'phpseclib3\\Net\\SFTP' : 'phpseclib\\Net\\SFTP';
-		if (!class_exists($this->class)) { throw new Failure('Providence phpseclib is required for SFTP.'); }
+		foreach (['phpseclib4\\Net\\SFTP', 'phpseclib3\\Net\\SFTP', 'phpseclib\\Net\\SFTP'] as $class) {
+			if (class_exists($class)) { $this->class = $class; break; }
+		}
+		if (!$this->class) { throw new Failure('Providence phpseclib is required for SFTP.'); }
 		$host = (string)$config->get('sftp_host'); $port = (int)$config->get('sftp_port',22);
 		$directory = (string)$config->get('sftp_directory'); $this->directory = rtrim($directory,'/');
 		$expected = (string)$config->get('sftp_host_key_sha256');
@@ -53,14 +55,15 @@ final class SftpTransport {
 				if (!$this->matches($partial,$local,false)) { throw new Failure('An existing partial upload does not match this archive. Operator review is required.'); }
 				$mode |= $class::RESUME;
 			}
-			if (!$this->client->put($partial,$local,$mode)) { throw new Failure('SFTP upload was interrupted. Retry the retained package.'); }
+			// phpseclib 4 returns void on success and throws on write failures.
+			if ($this->client->put($partial,$local,$mode) === false) { throw new Failure('SFTP upload was interrupted. Retry the retained package.'); }
 			// SFTP reports failed writes. Check completion without downloading a
 			// second copy of every successfully uploaded preservation archive.
 			$this->client->clearStatCache(); $remote_size = $this->client->filesize($partial);
 			if (!is_int($remote_size) || $remote_size !== filesize($local)) { throw new Failure('The uploaded archive size does not match the local archive.'); }
 			// Recheck the immutable name immediately before finalization. The account
 			// must have one writer; SFTP has no portable atomic no-replace rename.
-			if ($this->client->file_exists($final) || !$this->client->rename($partial,$final)) { throw new Failure('SFTP finalization failed. Operator review is required.'); }
+			if ($this->client->file_exists($final) || $this->client->rename($partial,$final) === false) { throw new Failure('SFTP finalization failed. Operator review is required.'); }
 		} catch (\Throwable $e) {
 			if ($e instanceof Failure) { throw $e; }
 			throw new Failure('SFTP transfer failed. Retry the retained package.');
@@ -70,9 +73,10 @@ final class SftpTransport {
 		$this->client->clearStatCache(); $size = $this->client->filesize($remote); $local_size = filesize($local);
 		if (!is_int($size) || $size < 0 || $size > $local_size || ($complete && $size !== $local_size)) { return false; }
 		$input = fopen($local,'rb');
+		$buffer = $this->class === 'phpseclib4\\Net\\SFTP' ? null : false;
 		try {
 			for ($offset=0; $offset<$size; $offset += strlen($block)) {
-				$block = $this->client->get($remote,false,$offset,min(1048576,$size-$offset));
+				$block = $this->client->get($remote,$buffer,$offset,min(1048576,$size-$offset));
 				if (!is_string($block) || $block === '' || $block !== fread($input,strlen($block))) { return false; }
 			}
 			return true;

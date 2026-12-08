@@ -25,6 +25,7 @@ TEST_PYTHON_BINARY="$(command -v python3)" php plugins/MDPNLOCKSSPreservation/te
 TEST_PYTHON_BINARY="$(command -v python3)" php plugins/MDPNLOCKSSPreservation/tests/report_test.php
 TEST_PYTHON_BINARY="$(command -v python3)" php plugins/MDPNLOCKSSPreservation/tests/change_scan_test.php
 php plugins/MDPNLOCKSSPreservation/tests/sftp_test.php
+php plugins/MDPNLOCKSSPreservation/tests/sftp_test.php --phpseclib4
 python3 -B -m unittest discover -s plugins/MDPNLOCKSSPreservation/tests -p 'test_*.py'
 php plugins/publicOai/tests/plugin_test.php
 php plugins/publicOai/tests/configuration_test.php
