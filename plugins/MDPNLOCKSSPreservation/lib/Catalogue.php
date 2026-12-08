@@ -98,7 +98,9 @@ final class ProvidenceCatalogue {
 		return $database !== '' ? '`'.$database.'`.' : '';
 	}
 	public function changeCursor() : int {
-		$q = $this->query('SELECT COALESCE(MAX(log_id),0) AS cursor FROM '.$this->changeLogPrefix().'ca_change_log'); $q->nextRow(); return (int)$q->get('cursor');
+		$q = $this->query('SELECT COALESCE(MAX(log_id),0) AS change_log_cursor FROM '.$this->changeLogPrefix().'ca_change_log');
+		$q->nextRow();
+		return (int)$q->get('change_log_cursor');
 	}
 	public function scanEvents(array $scope, int $since, ?int $cursor=null) : array {
 		$prefix = $this->changeLogPrefix();
