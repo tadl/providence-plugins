@@ -61,6 +61,7 @@ class SyntheticModel {
 	use NativeModelMedia;
 	public static $records = [];
 	public static $loadedWithCurrentUser = 0;
+	public static $blankLabelText = 'BLANK';
 	private $table; private $id;
 	private $aclDisabled = false;
 	public function __construct($table) { $this->table = $table; }
@@ -74,7 +75,7 @@ class SyntheticModel {
 	public function getPrimaryKey() { return $this->id; }
 	public function getDb() { return new Db(); }
 	public function getAppConfig() { return new Configuration(); }
-	public function hasField($field) { return in_array($field, ['access', 'deleted', 'type_id', 'idno', 'list_id', 'list_code'], true); }
+	public function hasField($field) { return in_array($field, ['access', 'deleted', 'type_id', 'idno', 'list_id', 'list_code', 'original_filename'], true); }
 	public function hasElement($field) {
 		foreach (array_keys(self::$records[$this->table][$this->id]) as $key) {
 			if ($key === $field || strpos($key, $field.'.') === 0) { return true; }
@@ -98,6 +99,7 @@ class SyntheticModel {
 	public function getTypeCode() { return $this->get('type_code') ?: 'still_image'; }
 	public function getTypeID() { return 1; }
 }
+function caGetBlankLabelText($table=null) { return SyntheticModel::$blankLabelText; }
 
 // Execute the native anonymous/world ACL implementation against SQLite.
 $source = file_get_contents($reference.'/app/models/ca_acl.php');
@@ -125,6 +127,7 @@ function configuration(): array {
 function fixture(): void {
 	ca_users::$denied = []; ca_acl::$s_acl_access_value_cache = [];
 	SyntheticModel::$loadedWithCurrentUser = 0;
+	SyntheticModel::$blankLabelText = 'BLANK';
 	Db::$pdo = new PDO('sqlite::memory:', null, null, [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION]);
 	Db::$pdo->exec('CREATE TABLE ca_acl (table_num INTEGER,row_id INTEGER,user_id INTEGER,group_id INTEGER,access INTEGER);
 		CREATE TABLE ca_objects_x_object_representations (relation_id INTEGER,object_id INTEGER,representation_id INTEGER,is_primary INTEGER,rank INTEGER);
@@ -155,7 +158,7 @@ function fixture(): void {
 		'ca_objects' => [100 => $object, 101 => $public, 102 => $public + ['preferred_labels.name' => 'Related public object'],
 			103 => array_replace($object, ['access' => 0]), 104 => $object, 105 => array_replace($object, ['deleted' => 1])],
 		'ca_object_representations' => [
-			200 => $public + ['preferred_labels.name' => 'Public original', 'media_caption' => ['Public caption.'], 'media_descriptor' => ['original' => ['FILENAME' => 'public.tif'], 'thumbnail' => ['FILENAME' => 'thumb.jpg'], 'INPUT' => ['MIMETYPE' => 'image/tiff']], 'media_urls' => ['original' => 'https://media.example.org/media/public.tif', 'thumbnail' => 'https://media.example.org/media/thumb.jpg']],
+			200 => $public + ['preferred_labels.name' => 'Public original', 'original_filename' => 'synthetic-upload.tif', 'media_caption' => ['Public caption.'], 'media_descriptor' => ['original' => ['FILENAME' => 'public.tif'], 'thumbnail' => ['FILENAME' => 'thumb.jpg'], 'INPUT' => ['MIMETYPE' => 'image/tiff']], 'media_urls' => ['original' => 'https://media.example.org/media/public.tif', 'thumbnail' => 'https://media.example.org/media/thumb.jpg']],
 			201 => array_replace($public, ['access' => 0, 'modified' => 600, 'preferred_labels.name' => 'SECRET paired JPEG', 'media_descriptor' => ['original' => ['FILENAME' => 'copy.jpg']], 'media_urls' => ['original' => 'https://media.example.org/media/private.jpg']]),
 			202 => array_replace($public, ['deleted' => 1, 'modified' => 500])],
 		'ca_entities' => [300 => $public + ['preferred_labels.displayname' => 'Fictional Creator', 'type_code' => 'ind'],
@@ -279,4 +282,69 @@ $embedded = $translation; $embedded['allowed_media_hosts'][] = 'video.example.or
 $external = 'https://video.example.org/watch?v=synthetic';
 SyntheticModel::$records['ca_object_representations'][200]['media_descriptor']['INPUT']['FETCHED_FROM'] = $external;
 check((new Catalogue($embedded))->record(100)['media'][0]['url'] === $external, 'An explicitly allowed external embedded URL keeps its query unchanged');
+
+// A stored native blank label is not a representation title. Resolve its public
+// filename while keeping manual labels, field permissions and private media intact.
+fixture();
+check((new Catalogue(configuration()))->record(100)['media'][0]['title'] === 'Public original', 'An explicit representation label wins over an available filename');
+foreach (['', '   ', null, [], '[BLANK]', ' [BLANK] '] as $label) {
+	SyntheticModel::$records['ca_object_representations'][200]['preferred_labels.name'] = $label;
+	check((new Catalogue(configuration()))->record(100)['media'][0]['title'] === 'synthetic-upload.tif', 'An empty or native-placeholder label falls back to the original filename with its extension');
+}
+SyntheticModel::$records['ca_object_representations'][200]['preferred_labels.name'] = ['[BLANK]', 'Real representation title'];
+check((new Catalogue(configuration()))->record(100)['media'][0]['title'] === 'Real representation title', 'A placeholder preceding a real preferred label does not trigger filename fallback');
+SyntheticModel::$records['ca_object_representations'][200]['preferred_labels.name'] = 'A photograph containing [BLANK] in its title';
+check((new Catalogue(configuration()))->record(100)['media'][0]['title'] === 'A photograph containing [BLANK] in its title', 'Only an entire placeholder value is treated as a missing label');
+SyntheticModel::$blankLabelText = 'No representation label';
+foreach (['[No representation label]', '[BLANK]'] as $label) {
+	SyntheticModel::$records['ca_object_representations'][200]['preferred_labels.name'] = $label;
+	check((new Catalogue(configuration()))->record(100)['media'][0]['title'] === 'synthetic-upload.tif', 'Configured and default native placeholders both use the filename');
+}
+foreach (['', '   ', '[BLANK]', '[No representation label]', '.', '..'] as $filename) {
+	SyntheticModel::$records['ca_object_representations'][200]['original_filename'] = $filename;
+	check((new Catalogue(configuration()))->record(100)['media'][0]['title'] === '', 'An unavailable or placeholder filename leaves the representation title empty');
+}
+unset(SyntheticModel::$records['ca_object_representations'][200]['original_filename']);
+check((new Catalogue(configuration()))->record(100)['media'][0]['title'] === '', 'A missing original filename does not become a fabricated representation title');
+foreach (['/synthetic/staging/frame-front.tif' => 'frame-front.tif',
+	'C:\\synthetic\\staging\\frame-back.pdf' => 'frame-back.pdf',
+	'\\\\synthetic-server\\staging\\café & snow.png' => 'café & snow.png'] as $filename => $basename) {
+	SyntheticModel::$records['ca_object_representations'][200]['original_filename'] = $filename;
+	check((new Catalogue(configuration()))->record(100)['media'][0]['title'] === $basename, 'Filename fallback exposes only the basename for Unix and Windows paths, preserving Unicode and extension');
+}
+ca_users::$denied = ['ca_object_representations.original_filename'];
+check((new Catalogue(configuration()))->record(100)['media'][0]['title'] === '', 'Anonymous original-filename bundle denial prevents filename fallback');
+SyntheticModel::$records['ca_object_representations'][200]['preferred_labels.name'] = 'Allowed descriptive title';
+check((new Catalogue(configuration()))->record(100)['media'][0]['title'] === 'Allowed descriptive title', 'Denying filename access does not suppress an independently permitted real label');
+
+// Carry resolved titles through the real metadata renderer's multi-file MODS tree.
+fixture();
+SyntheticModel::$records['ca_object_representations'][200]['preferred_labels.name'] = '[BLANK]';
+SyntheticModel::$records['ca_object_representations'][200]['original_filename'] = '/synthetic/staging/front & café.tif';
+SyntheticModel::$records['ca_object_representations'][201]['original_filename'] = 'SECRET-private-copy.jpg';
+SyntheticModel::$records['ca_object_representations'][203] = array_replace(SyntheticModel::$records['ca_object_representations'][200], [
+	'preferred_labels.name' => '', 'original_filename' => 'C:\\synthetic\\staging\\source-back.pdf',
+	'media_descriptor' => ['original' => ['FILENAME' => 'public-back.pdf'], 'INPUT' => ['MIMETYPE' => 'application/pdf']],
+	'media_urls' => ['original' => 'https://media.example.org/media/public-back.pdf']]);
+Db::$pdo->exec('INSERT INTO ca_objects_x_object_representations VALUES (8,100,203,0,3)');
+function constituentTitles(array $tree): array {
+	$titles = [];
+	foreach ($tree[0]['children'] as $node) {
+		if ($node['element'] !== 'mods:relatedItem'
+			|| !array_filter($node['children'], static fn($attribute) => $attribute['element'] === '@type' && $attribute['text'] === 'constituent')) { continue; }
+		foreach ($node['children'] as $child) {
+			if ($child['element'] !== 'mods:titleInfo') { continue; }
+			foreach ($child['children'] as $title) { if ($title['element'] === 'mods:title') { $titles[] = $title['text']; } }
+		}
+	}
+	return $titles;
+}
+$multiple = (new Catalogue(configuration()))->record(100);
+$multipleTree = \TADL\PublicOai\Metadata::render($multiple, 'mods');
+check(count($multiple['media']) === 2 && constituentTitles($multipleTree) === ['front & café.tif', 'source-back.pdf'], 'Public multi-file MODS constituents use resolved original filenames as their titles');
+check(!str_contains(json_encode($multipleTree), 'SECRET') && !str_contains(json_encode($multipleTree), '[BLANK]'), 'Filename fallback does not introduce private representations or native placeholders into MODS');
+ca_users::$denied = ['ca_object_representations.original_filename'];
+$withoutFilenames = \TADL\PublicOai\Metadata::render((new Catalogue(configuration()))->record(100), 'mods');
+check(constituentTitles($withoutFilenames) === [], 'Multi-file MODS omits titleInfo when neither public labels nor permitted filenames are available');
+check(!str_contains(json_encode($withoutFilenames), 'front & caf') && !str_contains(json_encode($withoutFilenames), 'source-back.pdf'), 'Denied original filenames never enter the rendered MODS tree');
 print 'Public OAI catalogue: '.$checks." checks passed.\n";

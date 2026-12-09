@@ -34,6 +34,13 @@ export their public representations only. Private paired JPEG/PDF copies remain
 private; a representation does not qualify solely because a database row exists.
 See [the crosswalk](docs/CROSSWALK.md) for the field allowlist and fidelity limits.
 
+For multi-file MODS records, a representation's meaningful public title is used
+first. Blank labels and native placeholders such as `[BLANK]` fall back to the
+publicly readable original filename, without its directory path. If neither is
+available, the constituent title is omitted. Existing catalogue labels are
+unchanged; this also handles older representations without filename-derived
+upload labels.
+
 The public Pawtucket frontend supplies object, representation-viewer and related
 record links. Original-file and thumbnail links use its public media URLs too.
 When Providence and Pawtucket expose shared media under different origins or

@@ -247,8 +247,21 @@ final class Catalogue {
 		if ($url === '') { return null; }
 		$mime = trim((string)($info['INPUT']['MIMETYPE'] ?? $original['MIMETYPE'] ?? ''));
 		if (!preg_match('~^[a-z0-9!#$&^_.+-]+/[a-z0-9!#$&^_.+-]+$~iD', $mime)) { $mime = ''; }
-		return ['url' => $url, 'mimetype' => $mime, 'title' => $this->values($representation, 'preferred_labels.name')[0] ?? '',
+		return ['url' => $url, 'mimetype' => $mime, 'title' => $this->representationTitle($representation),
 			'caption' => join("\n\n", $this->values($representation, 'media_caption'))];
+	}
+
+	private function representationTitle($representation): string {
+		$blankLabels = ['[BLANK]', '['.\caGetBlankLabelText('ca_object_representations').']'];
+		foreach ($this->values($representation, 'preferred_labels.name') as $title) {
+			if (!in_array($title, $blankLabels, true)) { return $title; }
+		}
+		foreach ($this->values($representation, 'original_filename') as $filename) {
+			// A legacy filename may include an ingest path; publish only the file's name.
+			$name = trim(basename(str_replace('\\', '/', $filename)));
+			if ($name !== '' && $name !== '.' && $name !== '..' && !in_array($name, $blankLabels, true)) { return $name; }
+		}
+		return '';
 	}
 
 	private function landing(string $kind, int $id): string {

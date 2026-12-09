@@ -37,6 +37,12 @@ top-level `access="raw object"` URL. Several files become `relatedItem
 type="constituent"` elements, each with its own title/caption, MIME type and raw
 URL; none is mislabeled as the complete multi-file object. The adapter supplies
 only usable public representations. Hidden paired JPEG/PDF copies remain hidden.
+Representation titles use the first meaningful public preferred label. Native
+blank-label placeholders such as `[BLANK]` are ignored; if no title remains,
+the adapter uses the publicly readable `original_filename`, keeping its extension
+and removing any directory path. Without either value, the constituent's title
+is omitted. This export fallback also covers older representations that predate
+filename-derived upload labels; it does not change stored catalogue metadata.
 The adapter can translate native original/preview URL prefixes to the public
 Pawtucket media alias, preserving the exact media hash and filename suffix.
 The viewer, raw-file and preview URLs then share the public frontend host while
