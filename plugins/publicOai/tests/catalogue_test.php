@@ -3,11 +3,13 @@
 if (PHP_SAPI !== 'cli') { http_response_code(404); exit; }
 error_reporting(E_ALL & ~E_DEPRECATED);
 define('__CA_ACL_READONLY_ACCESS__', 1);
+define('__CA_ACL_NO_ACCESS__', 0);
 define('__CA_ACL_EDIT_DELETE_ACCESS__', 3);
 define('__CA_BUNDLE_ACCESS_READONLY__', 1);
 function caGetOption($key, $options, $default=null) { return $options[$key] ?? $default; }
 function caACLIsEnabled($model, $options=[]) { return true; }
-function caSourceAccessControlIsEnabled($model) { return false; }
+function caDontEnforceACLForAdministrators($user) { return $user instanceof ca_users && $user->canDoAction('is_administrator'); }
+function caSourceAccessControlIsEnabled($model) { return Configuration::$sourceChecking; }
 function caGetMediaIconForSize($code, $width, $height) { return false; }
 
 // Use the real BaseModel media API; SearchResult-only APIs must not be stubbed here.
@@ -22,8 +24,9 @@ foreach (['getMediaInfo', 'getMediaUrl'] as $method) {
 }
 eval('trait NativeModelMedia { '.$mediaMethods.' }');
 class Configuration {
+	public static $typeChecking = false, $sourceChecking = false;
 	public static function load($path=null) { return new self(); }
-	public function get($key) { return $key === 'default_item_access_level' ? 1 : false; }
+	public function get($key) { return $key === 'default_item_access_level' ? 1 : ($key === 'perform_type_access_checking' && self::$typeChecking); }
 }
 class SyntheticResult {
 	private $rows; private $position = -1;
@@ -36,32 +39,57 @@ class Db {
 	public static $pdo;
 	public function query($sql, ...$params) {
 		if (count($params) === 1 && is_array($params[0])) { $params = $params[0]; }
-		$statement = self::$pdo->prepare($sql); $statement->execute($params);
+		// Native 2.0.12's batched ACL query expands IN (?) array parameters.
+		$parts = explode('?', $sql); $prepared = array_shift($parts); $bindings = [];
+		foreach ($params as $parameter) {
+			$values = is_array($parameter) ? $parameter : [$parameter];
+			$prepared .= $values ? join(',', array_fill(0, count($values), '?')) : 'NULL';
+			$prepared .= array_shift($parts); $bindings = array_merge($bindings, $values);
+		}
+		$statement = self::$pdo->prepare($prepared); $statement->execute($bindings);
 		return new SyntheticResult($statement->fetchAll(PDO::FETCH_ASSOC));
 	}
 	public function numErrors() { return 0; }
 }
 class ca_users {
-	private $id; public static $denied = [];
+	private $id; public static $denied = [], $deniedTypes = [], $deniedSources = [];
 	public function __construct($id=0) { $this->id = $id; }
 	public function getPrimaryKey() { return $this->id; }
 	public function getDb() { return new Db(); }
 	public function getUserGroups() { return []; }
+	public function canDoAction($action) { return $action === 'is_administrator' && $this->id === 99; }
 	public function getBundleAccessLevel($table, $bundle) { return in_array($table.'.'.$bundle, self::$denied, true) ? 0 : 1; }
-	public function getTypeAccessLevel($table, $type) { return 1; }
-	public function getSourceAccessLevel($table, $type) { return 1; }
+	public function getTypeAccessLevel($table, $type) { return in_array($table.'.'.$type, self::$deniedTypes, true) ? 0 : 1; }
+	public function getSourceAccessLevel($table, $source) { return in_array($table.'.'.$source, self::$deniedSources, true) ? 0 : 1; }
 }
 class Datamodel {
 	public const TABLES = ['ca_objects' => 57, 'ca_object_representations' => 56, 'ca_entities' => 20,
 		'ca_places' => 72, 'ca_collections' => 13, 'ca_list_items' => 33, 'ca_lists' => 32];
-	public static function getInstanceByTableName($table, $cache=false) { return new SyntheticModel($table); }
-	public static function getInstance($number, $cache=false) { return new SyntheticModel(array_search($number, self::TABLES, true)); }
+	public static function getInstanceByTableName($table, $cache=false) { $class = 'Synthetic_'.$table; return new $class($table); }
+	public static function getInstance($number, $cache=false) { return self::getInstanceByTableName(array_search($number, self::TABLES, true)); }
+}
+/** Native explicit result sets read named rows without the model's cached ACL-filtered search. */
+class SyntheticDescriptiveResult {
+	public static $created = [], $reads = [];
+	private $table, $ids, $id;
+	public function __construct(string $table, array $ids) {
+		$this->table = $table; $this->ids = $ids;
+		self::$created[] = [$table, $ids];
+	}
+	public function nextHit() { $this->id = array_shift($this->ids); return isset(SyntheticModel::$records[$this->table][$this->id]); }
+	public function get($field, $options=[]) {
+		self::$reads[] = [$this->table, $this->id, $field];
+		$field = preg_replace('/^'.preg_quote($this->table, '/').'\./', '', $field);
+		return SyntheticModel::$records[$this->table][$this->id][$field] ?? null;
+	}
 }
 class SyntheticModel {
 	use NativeModelMedia;
 	public static $records = [];
 	public static $loadedWithCurrentUser = 0;
 	public static $blankLabelText = 'BLANK';
+	public static $implicitMetadataReads = [];
+	public static $typeNameReads = 0;
 	private $table; private $id;
 	private $aclDisabled = false;
 	public function __construct($table) { $this->table = $table; }
@@ -75,7 +103,7 @@ class SyntheticModel {
 	public function getPrimaryKey() { return $this->id; }
 	public function getDb() { return new Db(); }
 	public function getAppConfig() { return new Configuration(); }
-	public function hasField($field) { return in_array($field, ['access', 'deleted', 'type_id', 'idno', 'list_id', 'list_code', 'original_filename'], true); }
+	public function hasField($field) { return in_array($field, ['access', 'deleted', 'type_id', 'source_id', 'idno', 'list_id', 'list_code', 'original_filename'], true); }
 	public function hasElement($field) {
 		foreach (array_keys(self::$records[$this->table][$this->id]) as $key) {
 			if ($key === $field || strpos($key, $field.'.') === 0) { return true; }
@@ -84,6 +112,11 @@ class SyntheticModel {
 	}
 	public function get($field, $options=[]) {
 		$field = preg_replace('/^'.preg_quote($this->table, '/').'\./', '', $field);
+		if ($field === 'type_id') {
+			return !empty($options['convertCodesToDisplayText'])
+				? (self::$records[$this->table][$this->id]['type_name'] ?? 'Still image')
+				: (self::$records[$this->table][$this->id]['type_id'] ?? 1);
+		}
 		if ($field === 'media') {
 			$descriptor = self::$records[$this->table][$this->id]['media_descriptor'] ?? null;
 			if (!is_array($descriptor)) { return []; }
@@ -92,13 +125,28 @@ class SyntheticModel {
 			}
 			return [$descriptor];
 		}
+		if (!$this->hasField(explode('.', $field)[0]) && !in_array($field, ['modified', 'type_name', 'type_code'], true)) {
+			// Providence load() may cache an empty, account-ACL-filtered search result
+			// even though disableACL(true) allowed the model's intrinsic row to load.
+			self::$implicitMetadataReads[] = [$this->table, $this->id, $field];
+			return null;
+		}
 		return self::$records[$this->table][$this->id][$field] ?? null;
 	}
+	public static function createResultSet($ids) { return new SyntheticDescriptiveResult(static::TABLE, $ids); }
 	public function getLastChangeTimestamp() { return ['timestamp' => (int)$this->get('modified')]; }
-	public function getTypeName() { return $this->get('type_name') ?: 'Still image'; }
+	public function getTypeName() { self::$typeNameReads++; return null; }
 	public function getTypeCode() { return $this->get('type_code') ?: 'still_image'; }
 	public function getTypeID() { return 1; }
+	public function getSourceFieldName() { return 'source_id'; }
 }
+class Synthetic_ca_objects extends SyntheticModel { public const TABLE = 'ca_objects'; }
+class Synthetic_ca_object_representations extends SyntheticModel { public const TABLE = 'ca_object_representations'; }
+class Synthetic_ca_entities extends SyntheticModel { public const TABLE = 'ca_entities'; }
+class Synthetic_ca_places extends SyntheticModel { public const TABLE = 'ca_places'; }
+class Synthetic_ca_collections extends SyntheticModel { public const TABLE = 'ca_collections'; }
+class Synthetic_ca_list_items extends SyntheticModel { public const TABLE = 'ca_list_items'; }
+class Synthetic_ca_lists extends SyntheticModel { public const TABLE = 'ca_lists'; }
 function caGetBlankLabelText($table=null) { return SyntheticModel::$blankLabelText; }
 
 // Execute the native anonymous/world ACL implementation against SQLite.
@@ -106,7 +154,9 @@ $source = file_get_contents($reference.'/app/models/ca_acl.php');
 if (!preg_match('/\tpublic static function accessForRow\(.*?(?=\n\t# -)/s', $source, $match)) {
 	throw new RuntimeException('Trusted native ACL method was not found.');
 }
-eval('class ca_acl { public static $s_acl_access_value_cache = []; '.$match[0].'}');
+$aclMethods = $match[0];
+if (preg_match('/\tpublic static function accessForRows\(.*?(?=\n\t# -)/s', $source, $match)) { $aclMethods .= $match[0]; }
+eval('class ca_acl { public static $s_acl_access_value_cache = []; '.$aclMethods.'}');
 require_once __DIR__.'/../lib/Catalogue.php';
 use TADL\PublicOai\Catalogue;
 
@@ -117,7 +167,7 @@ function check($condition, string $message): void {
 	$checks++;
 }
 $modelSource = $baseSource.file_get_contents($reference.'/app/lib/BaseModelWithAttributes.php').file_get_contents($reference.'/app/lib/LabelableBaseModelWithAttributes.php').file_get_contents($reference.'/app/lib/BundlableLabelableBaseModelWithAttributes.php');
-foreach (['load', 'disableACL', 'hasField', 'hasElement', 'get', 'getDb', 'getLastChangeTimestamp', 'getTypeName', 'getTypeCode', 'getTypeID', 'getPrimaryKey', 'tableName', 'tableNum'] as $method) {
+foreach (['load', 'disableACL', 'hasField', 'hasElement', 'get', 'getDb', 'getLastChangeTimestamp', 'getTypeCode', 'getTypeID', 'getSourceFieldName', 'getPrimaryKey', 'tableName', 'tableNum', 'createResultSet'] as $method) {
 	check((bool)preg_match('/function\s+&?'.preg_quote($method, '/').'\s*\(/', $modelSource), 'Catalogue method exists on trusted native models: '.$method);
 }
 function configuration(): array {
@@ -126,6 +176,11 @@ function configuration(): array {
 }
 function fixture(): void {
 	ca_users::$denied = []; ca_acl::$s_acl_access_value_cache = [];
+	ca_users::$deniedTypes = ca_users::$deniedSources = [];
+	Configuration::$typeChecking = Configuration::$sourceChecking = false;
+	SyntheticDescriptiveResult::$created = SyntheticDescriptiveResult::$reads = [];
+	SyntheticModel::$implicitMetadataReads = [];
+	SyntheticModel::$typeNameReads = 0;
 	SyntheticModel::$loadedWithCurrentUser = 0;
 	SyntheticModel::$blankLabelText = 'BLANK';
 	Db::$pdo = new PDO('sqlite::memory:', null, null, [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION]);
@@ -145,7 +200,7 @@ function fixture(): void {
 		INSERT INTO ca_objects_x_vocabulary_terms VALUES (1,100,600,3,0),(2,100,601,3,1);
 		INSERT INTO ca_objects_x_objects VALUES (1,100,102,3,0);
 		INSERT INTO ca_acl VALUES (57,104,NULL,NULL,0),(20,302,NULL,NULL,0),(20,302,99,NULL,3);');
-	$public = ['access' => 1, 'deleted' => 0, 'modified' => 100];
+	$public = ['access' => 1, 'deleted' => 0, 'source_id' => 7, 'modified' => 100];
 	$object = $public + ['idno' => 'EX.001', 'omeka_id' => 77, 'preferred_labels.name' => ['Example photograph'],
 		'nonpreferred_labels.name' => ['Alternate title'], 'description' => ['<p>Public description.</p>'],
 		'date' => [100 => [1 => ['dates_value' => 'circa 1940', 'dc_dates_types' => 'Inclusive'], 2 => ['dates_value' => '1942', 'dc_dates_types' => 'Created']]],
@@ -347,4 +402,139 @@ ca_users::$denied = ['ca_object_representations.original_filename'];
 $withoutFilenames = \TADL\PublicOai\Metadata::render((new Catalogue(configuration()))->record(100), 'mods');
 check(constituentTitles($withoutFilenames) === [], 'Multi-file MODS omits titleInfo when neither public labels nor permitted filenames are available');
 check(!str_contains(json_encode($withoutFilenames), 'front & caf') && !str_contains(json_encode($withoutFilenames), 'source-back.pdf'), 'Denied original filenames never enter the rendered MODS tree');
+
+// Reproduce the native advanced-ACL regression: loading the intrinsic row works,
+// while its implicit metadata search is empty. An explicitly authorized result
+// restores descriptive fields without changing the publication audience.
+fixture();
+SyntheticModel::$records['ca_objects'][100]['type_name'] = 'Photographic print';
+$model = Datamodel::getInstanceByTableName('ca_objects');
+$model->disableACL(true); $model->load(100); $model->disableACL(false);
+check($model->get('ca_objects.idno') === 'EX.001'
+	&& $model->get('ca_objects.preferred_labels.name') === null
+	&& $model->get('ca_objects.description') === null
+	&& $model->get('ca_objects.date') === null && $model->getTypeName() === null,
+	'The native boundary models a loaded intrinsic row with ACL-filtered implicit labels and attributes');
+SyntheticModel::$implicitMetadataReads = [];
+SyntheticModel::$typeNameReads = 0;
+$catalogue = new Catalogue(configuration(), $staffRequest);
+$restored = $catalogue->record(100);
+check($restored['titles'] === ['Example photograph'] && $restored['alternate_titles'] === ['Alternate title']
+	&& $restored['description'] === ['Public description.'] && count($restored['dates']) === 2,
+	'Explicit approved-row reads restore object labels, descriptions and structured dates');
+check($restored['genre'] === ['Photographic print'] && SyntheticModel::$typeNameReads === 0,
+	'Type display labels use permitted intrinsic list conversion instead of an ACL-filtered type-vocabulary model');
+check($restored['language'] === ['English'] && $restored['rights'] === [['value' => 'Example use statement', 'type' => 'use and reproduction']]
+	&& in_array(['type' => 'topic', 'value' => 'Public heading', 'authority' => 'lcsh'], $restored['subjects'], true)
+	&& in_array(['type' => 'geographic', 'value' => 'Fictional place'], $restored['subjects'], true)
+	&& in_array(['type' => 'topic', 'value' => 'Example subjects'], $restored['subjects'], true),
+	'Rights, language, controlled subjects, public places and vocabulary labels survive editor ACL filtering');
+$collection = ['type' => 'host', 'title' => 'Example collection',
+	'url' => 'https://catalogue.example.org/Detail/collections/500', 'identifier' => 'COLL.001'];
+check(in_array($collection, $restored['relations'], true), 'Every public part-of collection contributes its name, identifier and public landing URL');
+check(SyntheticModel::$implicitMetadataReads === [], 'The adapter does not use the implicit account-filtered search for descriptive metadata');
+check($catalogue->record(100) === $restored && count(SyntheticDescriptiveResult::$created) === count(array_unique(array_map(
+	static fn($entry) => $entry[0].'/'.join(',', $entry[1]), SyntheticDescriptiveResult::$created))),
+	'Descriptive readers are reused per table and record within one catalogue instance');
+foreach ([['ca_object_representations', 201], ['ca_object_representations', 202], ['ca_entities', 301], ['ca_entities', 302]] as [$table, $id]) {
+	check(!array_filter(SyntheticDescriptiveResult::$created, static fn($entry) => $entry === [$table, [$id]]),
+		'Private, deleted and anonymous-ACL-denied rows are never materialized by the explicit factory: '.$table.'/'.$id);
+}
+function elementTexts(array $nodes, string $element): array {
+	$values = [];
+	foreach ($nodes as $node) {
+		if ($node['element'] === $element) { $values[] = $node['text']; }
+		$values = array_merge($values, elementTexts($node['children'] ?? [], $element));
+	}
+	return $values;
+}
+$mods = \TADL\PublicOai\Metadata::render($restored, 'mods');
+$hosts = array_values(array_filter($mods[0]['children'], static fn($node) => $node['element'] === 'mods:relatedItem'
+	&& in_array(['element' => '@type', 'text' => 'host', 'children' => []], $node['children'], true)));
+check(count($hosts) === 1 && elementTexts($hosts, 'mods:title') === ['Example collection']
+	&& elementTexts($hosts, 'mods:identifier') === ['COLL.001']
+	&& elementTexts($hosts, 'mods:url') === ['https://catalogue.example.org/Detail/collections/500'],
+	'MODS host relatedItem contains the approved collection name, identifier and URL');
+$dc = \TADL\PublicOai\Metadata::render($restored, 'oai_dc');
+$dcRelations = elementTexts($dc, 'dc:relation');
+check(!array_diff(['Example collection', 'COLL.001', 'https://catalogue.example.org/Detail/collections/500'], $dcRelations),
+	'Dublin Core relations contain the same collection name, identifier and URL');
+check(elementTexts($mods, 'mods:abstract') === ['Public description.'] && elementTexts($mods, 'mods:dateCreated') === ['1942']
+	&& in_array('Example photograph', elementTexts($mods, 'mods:title'), true)
+	&& in_array('Example photograph', elementTexts($dc, 'dc:title'), true)
+	&& in_array('Public description.', elementTexts($dc, 'dc:description'), true)
+	&& elementTexts($dc, 'dc:date') === ['circa 1940', '1942'],
+	'Restored titles, descriptions and dates reach both metadata formats');
+
+foreach (['native', 'public_flags'] as $policy) {
+	fixture(); $config = array_replace(configuration(), ['item_acl_policy' => $policy]);
+	foreach (['ca_objects', 'ca_object_representations', 'ca_collections'] as $table) {
+		Configuration::$typeChecking = true; ca_users::$deniedTypes = [$table.'.1'];
+		SyntheticDescriptiveResult::$created = [];
+		$denied = (new Catalogue($config))->record(100);
+		check($table === 'ca_collections' ? !in_array($collection, $denied['relations'], true) : $denied === null,
+			'Anonymous type denial remains effective under '.$policy.': '.$table);
+		check(!array_filter(SyntheticDescriptiveResult::$created, static fn($entry) => $entry[0] === $table),
+			'Type-denied rows never reach explicit descriptive reads under '.$policy.': '.$table);
+		ca_users::$deniedTypes = []; Configuration::$typeChecking = false;
+		Configuration::$sourceChecking = true; ca_users::$deniedSources = [$table.'.7'];
+		SyntheticDescriptiveResult::$created = [];
+		$denied = (new Catalogue($config))->record(100);
+		check($table === 'ca_collections' ? !in_array($collection, $denied['relations'], true) : $denied === null,
+			'Anonymous source denial remains effective under '.$policy.': '.$table);
+		check(!array_filter(SyntheticDescriptiveResult::$created, static fn($entry) => $entry[0] === $table),
+			'Source-denied rows never reach explicit descriptive reads under '.$policy.': '.$table);
+		ca_users::$deniedSources = []; Configuration::$sourceChecking = false;
+	}
+	ca_users::$denied = ['ca_objects.preferred_labels', 'ca_objects.description', 'ca_objects.date', 'ca_objects.rights',
+		'ca_objects.subjects_text', 'ca_objects.lcsh_terms', 'ca_collections.preferred_labels', 'ca_object_representations.media_caption'];
+	SyntheticDescriptiveResult::$reads = [];
+	$denied = (new Catalogue($config))->record(100);
+	check($denied !== null && $denied['titles'] === [] && $denied['description'] === [] && $denied['dates'] === []
+		&& $denied['rights'] === [] && !in_array($collection, $denied['relations'], true) && $denied['media'][0]['caption'] === '',
+		'Anonymous metadata bundle denials are retained when explicit result sets restore editor-filtered fields under '.$policy);
+	foreach (SyntheticDescriptiveResult::$reads as [$table, $id, $field]) {
+		$root = explode('.', substr($field, strlen($table) + 1))[0];
+		check(!in_array($table.'.'.$root, ca_users::$denied, true), 'Denied bundles are rejected before descriptive reads: '.$table.'.'.$root);
+	}
+}
+
+fixture();
+$config = array_replace(configuration(), ['item_acl_policy' => 'public_flags']);
+Db::$pdo->exec('INSERT INTO ca_acl VALUES (56,200,NULL,NULL,0),(13,500,NULL,NULL,0)');
+check((new Catalogue(configuration()))->record(100) === null, 'Native policy still rejects a public representation denied by world ACL');
+$GLOBALS['AUTH_CURRENT_USER_ID'] = 99;
+$flagged = (new Catalogue($config, $staffRequest))->record(100);
+check($flagged['titles'] === ['Example photograph'] && in_array($collection, $flagged['relations'], true)
+	&& $flagged['media'][0]['title'] === 'Public original' && $flagged['media'][0]['caption'] === 'Public caption.',
+	'Public-flags policy restores all public descriptive paths despite backend representation and collection ACLs');
+check((new Catalogue($config))->record(104)['titles'] === ['Example photograph'],
+	'Public-flags policy restores descriptive labels on objects whose world ACL denies backend access');
+$GLOBALS['AUTH_CURRENT_USER_ID'] = 0;
+check((new Catalogue($config, $anonymousRequest))->record(100) === $flagged
+	&& $anonymousRequest->user->getPrimaryKey() === 0 && $staffRequest->user->getPrimaryKey() === 99
+	&& $GLOBALS['AUTH_CURRENT_USER_ID'] === 0, 'Explicit descriptive reads do not alter users or authentication state');
+$GLOBALS['AUTH_CURRENT_USER_ID'] = 99;
+SyntheticModel::$records['ca_object_representations'][200]['preferred_labels.name'] = '[BLANK]';
+check((new Catalogue($config))->record(100)['media'][0]['title'] === 'synthetic-upload.tif',
+	'Filename fallback still works when representation labels are read through explicit result sets');
+
+// Equal numeric IDs across tables and several objects must not share a reader.
+fixture();
+SyntheticModel::$records['ca_collections'][100] = array_replace(SyntheticModel::$records['ca_collections'][500], ['preferred_labels.name' => 'Same-ID collection', 'idno' => 'COLL.100']);
+SyntheticModel::$records['ca_object_representations'][100] = array_replace(SyntheticModel::$records['ca_object_representations'][200], [
+	'preferred_labels.name' => 'Same-ID representation', 'media_urls' => ['original' => 'https://media.example.org/media/second.tif', 'thumbnail' => 'https://media.example.org/media/second-thumb.jpg']]);
+SyntheticModel::$records['ca_objects'][106] = array_replace(SyntheticModel::$records['ca_objects'][100], ['preferred_labels.name' => ['Second object'], 'description' => ['Second description']]);
+SyntheticModel::$records['ca_collections'][501] = array_replace(SyntheticModel::$records['ca_collections'][500], ['preferred_labels.name' => 'Second collection', 'idno' => 'COLL.501']);
+Db::$pdo->exec('INSERT INTO ca_objects_x_object_representations VALUES (8,100,100,0,3),(9,106,200,1,0);
+	INSERT INTO ca_objects_x_collections VALUES (2,100,100,2,1),(3,106,501,2,0)');
+$catalogue = new Catalogue(configuration());
+$first = $catalogue->record(100); $second = $catalogue->record(106);
+check($first['titles'] === ['Example photograph'] && in_array('Same-ID representation', array_column($first['media'], 'title'), true)
+	&& in_array('Same-ID collection', array_column($first['relations'], 'title'), true),
+	'Equal object, representation and collection IDs retain table-specific descriptive readers');
+check($second['titles'] === ['Second object'] && $second['description'] === ['Second description']
+	&& in_array('Second collection', array_column($second['relations'], 'title'), true)
+	&& !in_array('Same-ID collection', array_column($second['relations'], 'title'), true),
+	'Several objects on one adapter retain record-specific metadata and collection readers');
 print 'Public OAI catalogue: '.$checks." checks passed.\n";

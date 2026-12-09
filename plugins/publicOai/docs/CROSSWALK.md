@@ -11,6 +11,12 @@ elements. A value's presence in the DTO means the catalogue adapter has already
 authorized it for anonymous publication. No internal notes, preservation state,
 staff records or storage paths belong in that DTO.
 
+The adapter reads labels and attributes from a native result set containing
+only the approved current row. It authorizes the row and each requested field
+before reading, independently of staff editing scope. This avoids the implicit
+ACL-filtered result cached inside native models and applies consistently to
+object descriptions, structured dates, captions and related public records.
+
 | Authorized description | MODS 3.8 | Dublin Core |
 | --- | --- | --- |
 | Primary and alternate titles | `titleInfo/title`; alternate `titleInfo` has `type="alternative"` | Repeated `dc:title` |
@@ -20,7 +26,8 @@ staff records or storage paths belong in that DTO.
 | Description, captions and approved notes | `abstract`; typed `note` | Description and labeled notes; actual source/coverage notes use their corresponding DC elements |
 | Object type, form, dimensions, duration and file format | `typeOfResource` when a defensible mapping exists; local/refined type in `genre`; `physicalDescription/form`, `extent` and `internetMediaType` | Repeated `dc:type` and `dc:format` |
 | Subjects and places | Typed `subject` children, authority code and validated authority URI where known | Subject names/text; geographic and temporal terms in `dc:coverage` |
-| Collections and related records | Typed `relatedItem` with title, identifier and public URL | Repeated `dc:relation` |
+| Direct public collections | `relatedItem type="host"` for `part_of`, with collection title, local identifier and public URL | Repeated `dc:relation` with collection title, URL and identifier |
+| Other related records | Typed `relatedItem` with title, identifier and public URL | Repeated `dc:relation` |
 | Rights and copyright | Typed `accessCondition`, including a validated rights URI where supplied | Repeated `dc:rights` |
 | Repository and digital access | `location/physicalLocation`; separately typed object/representation viewer, preview and raw URLs | Object landing, representation viewer and original-file URLs in `dc:identifier` |
 

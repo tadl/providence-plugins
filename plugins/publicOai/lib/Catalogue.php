@@ -8,6 +8,7 @@ final class Catalogue {
 	private $config;
 	private $anonymous;
 	private $cache = [];
+	private $readers = [];
 	private const RELATIONS = [
 		'ca_object_representations' => ['ca_objects_x_object_representations', 'representation_id'],
 		'ca_entities' => ['ca_objects_x_entities', 'entity_id'],
@@ -66,7 +67,7 @@ final class Catalogue {
 			foreach ($this->values($object, $field) as $value) { $record['identifiers'][] = ['type' => $type, 'value' => $value]; }
 		}
 		if ($this->bundle('ca_objects', 'type_id')) {
-			$record['genre'] = $this->texts($object->getTypeName());
+			$record['genre'] = $this->values($object, 'type_id');
 			$record['type'] = (string)$object->getTypeCode();
 		}
 		foreach (['description_source' => 'source of description', 'coverageNotes' => 'coverage',
@@ -136,9 +137,29 @@ final class Catalogue {
 		$table = $model->tableName(); $root = explode('.', $field)[0];
 		$labels = in_array($root, ['preferred_labels', 'nonpreferred_labels'], true);
 		if (!$this->bundle($table, $field) || (!$labels && !$model->hasField($root) && !$model->hasElement($root))) { return []; }
-		return $this->texts($model->get($table.'.'.$field, ['returnAsArray' => true,
+		$options = ['returnAsArray' => true,
 			'convertCodesToDisplayText' => true, 'dontReturnDefault' => true, 'text' => true,
-			'highlighting' => false, 'convertLineBreaks' => false]));
+			'highlighting' => false, 'convertLineBreaks' => false];
+		$reader = $model->hasField($root) ? $model : $this->descriptiveReader($model);
+		return $this->texts($reader->get($table.'.'.$field, $options));
+	}
+
+	/** Read an approved current row without the model's staff row-ACL result filter. */
+	private function descriptiveReader($model) {
+		$key = $model->tableName().'/'.(int)$model->getPrimaryKey();
+		if (!isset($this->readers[$key])) {
+			if (!$this->readable($model)) { throw new \RuntimeException('Public metadata row is not readable.'); }
+			// Model::load() builds an internal result filtered against the current
+			// backend account, even when that model instance defers its ACL check.
+			// The supported explicit-ID factory avoids that editor-scope filter.
+			// Callers still authorize each field through the anonymous bundle policy;
+			// relationship traversal remains in the separately checked adapter paths.
+			$class = get_class($model);
+			$reader = $class::createResultSet([(int)$model->getPrimaryKey()]);
+			if (!$reader || !$reader->nextHit()) { throw new \RuntimeException('Unable to read public descriptive metadata.'); }
+			$this->readers[$key] = $reader;
+		}
+		return $this->readers[$key];
 	}
 
 	private function texts($value): array {
@@ -154,7 +175,7 @@ final class Catalogue {
 
 	private function dates($object): array {
 		if (!$object->hasElement('date') || !$this->bundle('ca_objects', 'date')) { return []; }
-		$raw = $object->get('ca_objects.date', ['returnWithStructure' => true, 'convertCodesToDisplayText' => true,
+		$raw = $this->descriptiveReader($object)->get('ca_objects.date', ['returnWithStructure' => true, 'convertCodesToDisplayText' => true,
 			'dontReturnDefault' => true, 'text' => true]);
 		$dates = [];
 		$walk = function($row) use (&$walk, &$dates) {

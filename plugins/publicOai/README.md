@@ -28,6 +28,18 @@ flags. Select `public_flags` only after verifying that publication policy.
 Neither mode changes stored ACLs or backend staff permissions. Private objects
 and representations remain excluded in both modes.
 
+Descriptive values are read through native result sets for the explicitly
+approved current row, after the public row and anonymous field checks. This
+avoids inheriting a model's internally cached staff ACL filter, which can hide
+otherwise public labels and attributes in Providence 2.0.12. The same path covers
+object descriptions/dates, related names/subjects/collections and media captions.
+Direct public collection membership includes the collection name, identifier
+and frontend link: a MODS `relatedItem type="host"` for a `part_of` relationship,
+or repeated `dc:relation` values in simple Dublin Core.
+Harvest with anonymous requests. Native field restrictions can further narrow
+an authenticated staff account's response; that account never enlarges the
+anonymous publication policy.
+
 Only approved descriptive fields and readable related records are exported.
 Objects with only private representations are excluded. Mixed-access objects
 export their public representations only. Private paired JPEG/PDF copies remain
